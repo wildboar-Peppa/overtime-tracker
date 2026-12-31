@@ -1,7 +1,6 @@
 import {
   DEFAULT_SETTINGS,
   addDays,
-  calcHoursBetweenTimes,
   computeSummary,
   computeWeekStats,
   createEmptyState,
@@ -214,7 +213,7 @@ function setTab(tab) {
 
 function renderEntryItem(entry) {
   if (entry.kind === 'overtime') {
-    const timePart = entry.startTime && entry.endTime ? `${entry.startTime}–${entry.endTime}` : '手动时长';
+    const timePart = entry.startTime && entry.endTime ? `${entry.startTime}–${entry.endTime}` : '固定时长';
     const note = entry.note || '加班记录';
     const tags = [
       `<span class="tag comp">调休 +${formatHours(entry.compHours)}h</span>`,
@@ -868,9 +867,7 @@ function openModal(type, { id = null, defaultDate = null } = {}) {
   if (type === 'overtime') {
     const existing = id ? appState.data.overtimeRecords.find((r) => r.id === id) : null;
     const date = existing ? existing.date : fallbackDate;
-    const startTime = existing ? existing.startTime : '';
-    const endTime = existing ? existing.endTime : '';
-    const hours = existing ? existing.hours : 2;
+    const hours = existing ? (existing.hours === 4 || existing.hours === 8 ? existing.hours : 4) : 4;
     const compHours = existing ? existing.compHours : suggestCompHours(hours, settings);
     const mealAmount = existing ? existing.mealAmount : suggestMealAmount(hours, settings);
     const note = existing ? existing.note : '';
@@ -887,22 +884,11 @@ function openModal(type, { id = null, defaultDate = null } = {}) {
           <input type="date" id="f-date" class="form-input" value="${date}" required />
         </div>
         <div class="form-group">
-          <label class="form-label">起止时间 <small>可选，填入后自动计算时长</small></label>
-          <div class="form-row-2">
-            <input type="time" id="f-start" class="form-input" value="${escapeHtml(startTime)}" aria-label="开始时间" />
-            <input type="time" id="f-end" class="form-input" value="${escapeHtml(endTime)}" aria-label="结束时间" />
-          </div>
-        </div>
-        <div class="form-group">
-          <label class="form-label" for="f-hours">加班时长（小时）</label>
-          <input type="number" step="any" min="0.01" max="24" inputmode="decimal" id="f-hours" class="form-input" value="${hours}" required />
+          <label class="form-label">加班时长</label>
+          <input type="hidden" id="f-hours" value="${hours}" />
           <div class="chip-row">
-            ${[0.5, 1, 1.5, 2, 2.5, 3, 4]
-              .map(
-                (v) =>
-                  `<button type="button" class="chip-btn ${hours === v ? 'active' : ''}" data-quick-hours="${v}">${v}h</button>`
-              )
-              .join('')}
+            <button type="button" class="chip-btn ${hours === 4 ? 'active' : ''}" data-quick-hours="4">4小时</button>
+            <button type="button" class="chip-btn ${hours === 8 ? 'active' : ''}" data-quick-hours="8">8小时</button>
           </div>
         </div>
         <div class="form-row-2">
@@ -1122,8 +1108,6 @@ function closeModal() {
 
 function bindOvertimeForm(existing) {
   const form = document.getElementById('modal-form');
-  const startEl = document.getElementById('f-start');
-  const endEl = document.getElementById('f-end');
   const hoursEl = document.getElementById('f-hours');
   const compEl = document.getElementById('f-comp');
   const mealEl = document.getElementById('f-meal');
@@ -1148,28 +1132,12 @@ function bindOvertimeForm(existing) {
     mealTouched = true;
   });
 
-  const handleTimeChange = () => {
-    const calculated = calcHoursBetweenTimes(startEl.value, endEl.value);
-    if (calculated !== null && calculated > 0) {
-      hoursEl.value = calculated;
-      syncSuggestions(calculated);
-    }
-  };
-
-  startEl.addEventListener('change', handleTimeChange);
-  endEl.addEventListener('change', handleTimeChange);
-
-  hoursEl.addEventListener('input', () => {
-    const hrs = Number(hoursEl.value);
-    if (Number.isFinite(hrs) && hrs >= 0) syncSuggestions(hrs);
-  });
+  syncSuggestions(Number(hoursEl.value));
 
   modalSheet.querySelectorAll('[data-quick-hours]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const val = Number(btn.dataset.quickHours);
       hoursEl.value = val;
-      startEl.value = '';
-      endEl.value = '';
       syncSuggestions(val);
     });
   });
@@ -1181,16 +1149,16 @@ function bindOvertimeForm(existing) {
     const mealAmount = roundNum(mealEl.value, 2);
     const date = dateEl.value || toDateStr();
 
-    if (!(hours > 0)) {
-      showToast('请输入大于 0 的加班时长');
+    if (hours !== 4 && hours !== 8) {
+      showToast('加班时长只能选择 4 小时或 8 小时');
       return;
     }
 
     const record = {
       id: existing ? existing.id : uid('ot'),
       date,
-      startTime: startEl.value || '',
-      endTime: endEl.value || '',
+      startTime: '',
+      endTime: '',
       hours,
       compHours: Math.max(0, compHours),
       mealAmount: Math.max(0, mealAmount),
