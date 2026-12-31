@@ -1,9 +1,10 @@
-const CACHE_NAME = 'overtime-tracker-v2';
+const CACHE_NAME = 'overtime-tracker-v3';
 const ASSETS = [
   './',
   './index.html',
   './styles.css',
   './store.js',
+  './cloud.js',
   './app.js',
   './manifest.webmanifest',
   './icon.svg',
