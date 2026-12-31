@@ -26,6 +26,23 @@ import {
   toDateStr,
   uid,
 } from './store.js';
+import {
+  deleteCompUse,
+  deleteMealUse,
+  deleteOvertime,
+  getLastSyncTime,
+  getStoredSession,
+  pushAllRecords,
+  replaceAllCloudData,
+  signInWithEmail,
+  signOut,
+  signUpWithEmail,
+  syncAndMergeState,
+  upsertCompUse,
+  upsertMealUse,
+  upsertOvertime,
+  upsertSettings,
+} from './cloud.js';
 
 const ICONS = {
   chevronLeft: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>`,
@@ -37,16 +54,21 @@ const ICONS = {
   search: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>`,
   download: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5M12 15V3"/></svg>`,
   inbox: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>`,
+  cloud: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>`,
 };
 
 const appState = {
   data: loadState(),
+  session: getStoredSession(),
+  syncStatus: getStoredSession() ? 'synced' : 'local', // 'local' | 'syncing' | 'synced' | 'error'
+  lastSyncError: '',
+  lastAutoPullAt: 0,
   tab: 'overview',
   selectedWeekStart: getWeekStart(toDateStr()),
   recordsFilter: 'all',
   recordsSearch: '',
   statsMode: 'weekly',
-  modal: null, // { type: 'overtime'|'compUse'|'mealUse', id?: string, defaultDate?: string }
+  modal: null, // { type: 'overtime'|'compUse'|'mealUse'|'auth', id?: string, defaultDate?: string }
   toastTimer: null,
 };
 
@@ -67,6 +89,102 @@ function escapeHtml(str) {
 
 function persist() {
   saveState(appState.data);
+}
+
+function formatSyncTime(ts) {
+  if (!ts) return '尚未同步';
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+}
+
+function renderCloudPill() {
+  if (!appState.session) {
+    return `<button type="button" class="cloud-pill" data-action="open-auth"><span class="sync-dot"></span><span>云同步</span></button>`;
+  }
+  if (appState.syncStatus === 'syncing') {
+    return `<button type="button" class="cloud-pill syncing" data-action="sync-now"><span class="sync-dot"></span><span>同步中</span></button>`;
+  }
+  if (appState.syncStatus === 'error') {
+    return `<button type="button" class="cloud-pill error" data-action="sync-now" title="${escapeHtml(appState.lastSyncError)}"><span class="sync-dot"></span><span>重试同步</span></button>`;
+  }
+  return `<button type="button" class="cloud-pill synced" data-action="sync-now"><span class="sync-dot"></span><span>已同步</span></button>`;
+}
+
+function updateCloudIndicators() {
+  const pill = document.querySelector('.cloud-pill');
+  if (pill) {
+    const tmp = document.createElement('div');
+    tmp.innerHTML = renderCloudPill();
+    pill.replaceWith(tmp.firstElementChild);
+  }
+  if (appState.tab === 'settings' && !appState.modal) {
+    render();
+  }
+}
+
+async function runCloudWrite(fn) {
+  if (!appState.session) return;
+  appState.syncStatus = 'syncing';
+  updateCloudIndicators();
+  try {
+    await fn();
+    appState.session = getStoredSession();
+    appState.syncStatus = appState.session ? 'synced' : 'local';
+    appState.lastSyncError = '';
+  } catch (err) {
+    if (err.message === 'AUTH_EXPIRED' || err.message === 'AUTH_REQUIRED') {
+      appState.session = null;
+      appState.syncStatus = 'local';
+      showToast('登录已过期，请重新登录以恢复云同步');
+    } else {
+      appState.syncStatus = 'error';
+      appState.lastSyncError = err.message || '同步失败';
+    }
+  }
+  updateCloudIndicators();
+}
+
+async function performSync({ silent = false, showMergeToast = false } = {}) {
+  const stored = getStoredSession();
+  if (!stored) return;
+  appState.session = stored;
+  appState.syncStatus = 'syncing';
+  updateCloudIndicators();
+  try {
+    const merged = await syncAndMergeState(appState.data, { pushLocalOnly: true });
+    appState.data = {
+      version: 1,
+      settings: merged.settings,
+      overtimeRecords: merged.overtimeRecords,
+      compUses: merged.compUses,
+      mealUses: merged.mealUses,
+    };
+    appState.lastAutoPullAt = Date.now();
+    appState.syncStatus = 'synced';
+    appState.lastSyncError = '';
+    persist();
+    if (!appState.modal) render();
+    if (!silent) {
+      if (showMergeToast && merged.pushedCount > 0) {
+        showToast(`同步完成，已上传 ${merged.pushedCount} 条本地记录`);
+      } else {
+        showToast('云端数据已同步');
+      }
+    }
+  } catch (err) {
+    if (err.message === 'AUTH_EXPIRED' || err.message === 'AUTH_REQUIRED') {
+      appState.session = null;
+      appState.syncStatus = 'local';
+      if (!silent) showToast('登录已过期，请重新登录');
+    } else {
+      appState.syncStatus = 'error';
+      appState.lastSyncError = err.message || '同步失败';
+      if (!silent) showToast(`同步失败：${appState.lastSyncError}`);
+    }
+    updateCloudIndicators();
+  }
 }
 
 function showToast(msg) {
@@ -222,11 +340,10 @@ function renderOverview() {
         <h1 class="page-title">加班调休记</h1>
         <p class="page-subtitle">记录每周加班、调休与餐补余额</p>
       </div>
-      ${
-        !isCurrentWeek
-          ? `<button type="button" class="ghost-pill" data-action="go-this-week">回到本周</button>`
-          : `<button type="button" class="ghost-pill" data-action="open-modal" data-type="overtime">+ 记加班</button>`
-      }
+      <div class="header-actions">
+        ${renderCloudPill()}
+        ${!isCurrentWeek ? `<button type="button" class="ghost-pill" data-action="go-this-week">回本周</button>` : ''}
+      </div>
     </header>
 
     <section class="week-bar" aria-label="周切换">
@@ -537,13 +654,57 @@ function renderStats() {
 function renderSettings() {
   const s = appState.data.settings;
   const counts = appState.data;
+  const session = appState.session;
+  const lastSync = getLastSyncTime();
+  const statusDesc =
+    appState.syncStatus === 'syncing'
+      ? '正在同步云端…'
+      : appState.syncStatus === 'error'
+        ? `同步异常：${appState.lastSyncError || '请点击重试'}`
+        : `上次同步：${formatSyncTime(lastSync)}`;
+
+  const accountCard = session
+    ? `
+      <div class="card account-card">
+        <div class="account-top">
+          <div class="account-avatar">${ICONS.cloud}</div>
+          <div class="account-info">
+            <strong>${escapeHtml(session.user.email || '已登录账号')}</strong>
+            <span>${escapeHtml(statusDesc)}</span>
+          </div>
+          ${renderCloudPill()}
+        </div>
+        <div class="account-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-action="sync-now">立即同步云端</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="sign-out">退出登录</button>
+        </div>
+      </div>
+    `
+    : `
+      <div class="card account-card">
+        <div class="account-top">
+          <div class="account-avatar">${ICONS.cloud}</div>
+          <div class="account-info">
+            <strong>开启云端自动同步</strong>
+            <span>登录邮箱后，手机与电脑自动同步加班、调休和餐补</span>
+          </div>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" style="width:100%;" data-action="open-auth">邮箱登录 / 注册</button>
+      </div>
+    `;
+
   return `
     <header class="page-header">
       <div>
         <h1 class="page-title">规则与设置</h1>
-        <p class="page-subtitle">配置默认换算规则与数据备份</p>
+        <p class="page-subtitle">云端账号、换算规则与数据备份</p>
       </div>
     </header>
+
+    <div class="section-header">
+      <h2 class="section-title">云端同步</h2>
+    </div>
+    ${accountCard}
 
     <div class="section-header">
       <h2 class="section-title">默认计算规则</h2>
@@ -613,7 +774,7 @@ function renderSettings() {
       <strong>添加到手机主屏（类小程序体验）</strong>
       iOS Safari：点击底部「分享」→「添加到主屏幕」。<br/>
       Android Chrome / Edge：点击菜单「⋮」→「安装应用」或「添加到主屏幕」。<br/>
-      所有数据仅保存在当前设备本地（localStorage），建议定期导出 JSON 备份。
+      ${session ? '当前已开启 Supabase 云端同步，记录同时缓存在本地支持离线打开。' : '未登录时数据仅保存在本机浏览器，登录云端账号后即可多端自动同步。'}
     </div>
   `;
 }
@@ -660,6 +821,7 @@ function bindSettingsInputs() {
     appState.data.settings[key] = value;
     persist();
     showToast('已保存规则设置');
+    runCloudWrite(() => upsertSettings(appState.data.settings));
   };
 
   ratioEl?.addEventListener('change', () => {
@@ -869,6 +1031,83 @@ function openModal(type, { id = null, defaultDate = null } = {}) {
     `;
 
     bindMealUseForm(existing, maxAvail);
+  } else if (type === 'auth') {
+    let mode = 'login';
+    const renderAuthSheet = (msg = '', msgKind = 'error') => {
+      modalSheet.innerHTML = `
+        <div class="sheet-handle"></div>
+        <div class="sheet-header">
+          <h2 class="sheet-title">${mode === 'login' ? '登录云端账号' : '注册云端账号'}</h2>
+          <button type="button" class="close-btn" data-action="close-modal" aria-label="关闭">×</button>
+        </div>
+        <div class="segmented" style="margin-bottom:14px;">
+          <button type="button" class="seg-btn ${mode === 'login' ? 'active' : ''}" data-auth-mode="login">登录</button>
+          <button type="button" class="seg-btn ${mode === 'signup' ? 'active' : ''}" data-auth-mode="signup">注册</button>
+        </div>
+        ${msg ? `<div class="auth-msg ${msgKind}">${escapeHtml(msg)}</div>` : ''}
+        <form id="auth-form">
+          <div class="form-group">
+            <label class="form-label" for="auth-email">邮箱地址</label>
+            <input type="email" id="auth-email" class="form-input" autocomplete="email" placeholder="you@example.com" required />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="auth-password">密码 <small>${mode === 'signup' ? '至少 6 位' : ''}</small></label>
+            <input type="password" id="auth-password" class="form-input" autocomplete="${mode === 'login' ? 'current-password' : 'new-password'}" minlength="6" placeholder="请输入密码" required />
+          </div>
+          <p class="empty-desc" style="margin:-4px 0 6px; text-align:left;">
+            登录后将自动把本机现有记录合并上传到你的私有云端空间，并在多设备间自动同步。
+          </p>
+          <div class="sheet-actions">
+            <button type="submit" id="auth-submit-btn" class="btn btn-primary">${mode === 'login' ? '登录并同步' : '注册账号'}</button>
+          </div>
+        </form>
+      `;
+
+      modalSheet.querySelectorAll('[data-auth-mode]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          mode = btn.dataset.authMode;
+          renderAuthSheet();
+        });
+      });
+
+      const form = document.getElementById('auth-form');
+      const submitBtn = document.getElementById('auth-submit-btn');
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const email = document.getElementById('auth-email').value.trim();
+        const password = document.getElementById('auth-password').value;
+        if (!email || password.length < 6) {
+          renderAuthSheet('请输入有效邮箱以及至少 6 位密码', 'error');
+          return;
+        }
+        submitBtn.disabled = true;
+        submitBtn.textContent = mode === 'login' ? '登录中…' : '注册中…';
+        try {
+          if (mode === 'login') {
+            const session = await signInWithEmail(email, password);
+            appState.session = session;
+            closeModal();
+            showToast('登录成功，正在同步数据…');
+            await performSync({ silent: false, showMergeToast: true });
+          } else {
+            const result = await signUpWithEmail(email, password);
+            if (result.needsEmailConfirm) {
+              mode = 'login';
+              renderAuthSheet(`注册成功！我们已向 ${email} 发送验证邮件，请点击邮件中的链接完成验证后再回来登录。`, 'success');
+            } else {
+              appState.session = result.session;
+              closeModal();
+              showToast('注册并登录成功，正在同步…');
+              await performSync({ silent: false, showMergeToast: true });
+            }
+          }
+        } catch (err) {
+          renderAuthSheet(err.message || '操作失败，请重试', 'error');
+        }
+      });
+    };
+
+    renderAuthSheet();
   }
 
   modalRoot.hidden = false;
@@ -971,6 +1210,7 @@ function bindOvertimeForm(existing) {
     closeModal();
     render();
     showToast(existing ? '已更新加班记录' : `已记录加班 ${formatHours(hours)} 小时`);
+    runCloudWrite(() => upsertOvertime(record));
   });
 }
 
@@ -1033,6 +1273,7 @@ function bindCompUseForm(existing, maxAvail) {
     closeModal();
     render();
     showToast(existing ? '已更新调休记录' : `已记录使用调休 ${formatHours(hours)} 小时`);
+    runCloudWrite(() => upsertCompUse(record));
   });
 }
 
@@ -1095,6 +1336,7 @@ function bindMealUseForm(existing, maxAvail) {
     closeModal();
     render();
     showToast(existing ? '已更新餐补记录' : `已记录使用餐补 ¥${formatMoney(amount)}`);
+    runCloudWrite(() => upsertMealUse(record));
   });
 }
 
@@ -1142,6 +1384,19 @@ document.addEventListener('click', (e) => {
     openModal('overtime', { defaultDate: target.dataset.date });
   } else if (action === 'edit-entry') {
     openModal(target.dataset.kind, { id: target.dataset.id });
+  } else if (action === 'open-auth') {
+    openModal('auth');
+  } else if (action === 'sync-now') {
+    performSync({ silent: false, showMergeToast: true });
+  } else if (action === 'sign-out') {
+    if (!window.confirm('退出登录后将停止云端自动同步（本机已保存的记录仍会保留），确定退出吗？')) return;
+    signOut().then(() => {
+      appState.session = null;
+      appState.syncStatus = 'local';
+      appState.lastSyncError = '';
+      render();
+      showToast('已退出登录');
+    });
   } else if (action === 'delete-entry') {
     if (!appState.modal?.id) return;
     if (!window.confirm('确定要删除这条记录吗？')) return;
@@ -1157,6 +1412,11 @@ document.addEventListener('click', (e) => {
     closeModal();
     render();
     showToast('已删除记录');
+    runCloudWrite(() => {
+      if (type === 'overtime') return deleteOvertime(id);
+      if (type === 'compUse') return deleteCompUse(id);
+      return deleteMealUse(id);
+    });
   } else if (action === 'set-filter') {
     appState.recordsFilter = target.dataset.filter;
     render();
@@ -1184,6 +1444,7 @@ document.addEventListener('click', (e) => {
     persist();
     setTab('overview');
     showToast('已加载示例数据');
+    runCloudWrite(() => replaceAllCloudData(appState.data));
   } else if (action === 'clear-all') {
     if (!window.confirm('确定清空所有加班、调休和餐补记录吗？此操作不可撤销。')) return;
     appState.data = createEmptyState();
@@ -1191,6 +1452,7 @@ document.addEventListener('click', (e) => {
     persist();
     render();
     showToast('已清空全部数据');
+    runCloudWrite(() => replaceAllCloudData(appState.data));
   }
 });
 
@@ -1207,6 +1469,7 @@ importInput.addEventListener('change', async (e) => {
     persist();
     setTab('overview');
     showToast('备份已恢复');
+    runCloudWrite(() => replaceAllCloudData(appState.data));
   } catch (err) {
     showToast(`导入失败：${err.message || '文件格式错误'}`);
   }
@@ -1225,3 +1488,16 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
 
 // Initial render
 render();
+
+// Auto-sync on startup and when returning to the app
+if (appState.session) {
+  performSync({ silent: true });
+}
+window.addEventListener('focus', () => {
+  if (appState.session && Date.now() - appState.lastAutoPullAt > 30_000) {
+    performSync({ silent: true });
+  }
+});
+window.addEventListener('online', () => {
+  if (appState.session) performSync({ silent: true });
+});
